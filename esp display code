@@ -1,0 +1,537 @@
+#include <Arduino_GFX_Library.h>
+#include <Wire.h>
+#include <TAMC_GT911.h>
+
+// Einstellungen (nur diese Zeilen bei Bedarf aendern)
+// Bild steht auf dem Kopf?   2 -> 0 (oder 0 -> 2)
+// Farben invertiert?         true -> false (oder false -> true)
+#define DISPLAY_ROTATION 2
+#define DISPLAY_INVERT true
+// Hoehe des Frametime-Graphen in ms (33 = Skala bis 30 FPS)
+#define GRAPH_MAX_MS 33
+// Balken-Skala der Stromseite in Watt (Maximalwerte deiner Hardware)
+#define CPU_MAX_W 125
+#define GPU_MAX_W 250
+
+#define TOUCH_SDA 8
+#define TOUCH_SCL 4
+#define TOUCH_INT 3
+#define TOUCH_RST 38
+#define TOUCH_W 480
+#define TOUCH_H 272
+
+#define C_BG    0x0000
+#define C_DARK  0x2104
+#define C_GRID  0x4208
+#define C_GREY  0x8410
+#define C_WHITE 0xFFFF
+#define C_RED   0xF800
+#define C_GRN   0x07E0
+#define C_YEL   0xFFE0
+#define C_CYAN  0x07FF
+
+// Graph-Bereich auf der FPS-Seite
+#define GX 20
+#define GY 102
+#define GW 440
+#define GH 122
+#define GSTEP 4
+#define GN 110
+
+#define PAGES 7
+#define PAGE_FPS 3
+
+Arduino_DataBus *bus = new Arduino_ESP32QSPI(45, 47, 21, 48, 40, 39);
+Arduino_GFX *gfx = new Arduino_NV3041A(bus, GFX_NOT_DEFINED, 0, false);
+TAMC_GT911 tp(TOUCH_SDA, TOUCH_SCL, TOUCH_INT, TOUCH_RST, TOUCH_W, TOUCH_H);
+
+const char *titles[PAGES] = {"Uebersicht", "CPU", "GPU", "FPS", "Stabilitaet", "Strom", "Temperaturen"};
+
+struct Data {
+  int ct = -1, cl = -1, gt = -1, gl = -1;
+  int fps = -1, ft = -1;
+  int cp = -1, gp = -1, wh = -1;
+  int af = -1, lo = -1, l1 = -1, jt = -1, al = -1, st = -1, ru = -1, ts = -1;
+  int src = 0;
+  int ck = -1, gh = -1, bm = -1, mo = -1, sd = -1;
+  int xc = -1, xcn = 0, xcs = 0;
+  int xg = -1, xgn = 0, xgs = 0;
+  int fs = 0;
+  bool gotFs = false;
+};
+
+Data cur;
+int16_t ftHist[GN];
+int gIdx = 0;
+int page = 0;
+int fsState = 0;
+int pageBeforeFs = 0;
+int connShown = -1;
+bool dirty = true;
+bool pageChanged = false;
+bool wasTouched = false;
+unsigned long lastData = 0;
+unsigned long lastHeal = 0;
+
+char lineBuf[420];
+int lineLen = 0;
+
+// ---------- Farben ----------
+uint16_t tempColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v < 65) return C_GRN;
+  if (v < 80) return C_YEL;
+  return C_RED;
+}
+
+// Temperatur mit eigener Warn- und Kritisch-Schwelle
+uint16_t tColor(int v, int warn, int crit) {
+  if (v < 0) return C_GREY;
+  if (v < warn) return C_GRN;
+  if (v < crit) return C_YEL;
+  return C_RED;
+}
+
+uint16_t loadColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v < 70) return C_GRN;
+  if (v < 90) return C_YEL;
+  return C_RED;
+}
+
+uint16_t fpsColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v >= 60) return C_GRN;
+  if (v >= 30) return C_YEL;
+  return C_RED;
+}
+
+// ft10 = Frametime in 0,1 ms (69 = 6,9 ms)
+uint16_t ftColor(int ft10) {
+  if (ft10 < 0) return C_GREY;
+  if (ft10 <= 167) return C_GRN;
+  if (ft10 <= 333) return C_YEL;
+  return C_RED;
+}
+
+// Jitter in 0,1 ms
+uint16_t jtColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v <= 10) return C_GRN;
+  if (v <= 30) return C_YEL;
+  return C_RED;
+}
+
+// Wechsel in Prozent
+uint16_t alColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v <= 10) return C_GRN;
+  if (v <= 25) return C_YEL;
+  return C_RED;
+}
+
+uint16_t stabColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v >= 85) return C_GRN;
+  if (v >= 70) return C_YEL;
+  return C_RED;
+}
+
+uint16_t ruColor(int v) {
+  if (v < 0) return C_GREY;
+  if (v == 0) return C_GRN;
+  if (v < 10) return C_YEL;
+  return C_RED;
+}
+
+uint16_t pwrColor(int v, int maxv) {
+  if (v < 0) return C_GREY;
+  int p = v * 100 / maxv;
+  if (p < 60) return C_GRN;
+  if (p < 85) return C_YEL;
+  return C_RED;
+}
+
+// ---------- Zeichenhilfen ----------
+void putVal(int x, int y, uint8_t size, uint16_t col, int v, const char *suffix, int width) {
+  char b[28], n[12];
+  if (v < 0) strcpy(n, "--");
+  else snprintf(n, sizeof(n), "%d", v);
+  snprintf(b, sizeof(b), "%*s%s", width, n, suffix);
+  gfx->setTextSize(size);
+  gfx->setTextColor(col, C_BG);
+  gfx->setCursor(x, y);
+  gfx->print(b);
+}
+
+void putFt(int x, int y, uint8_t size, uint16_t col, int ft10) {
+  char n[16], b[20];
+  if (ft10 < 0) strcpy(n, "--.-ms");
+  else snprintf(n, sizeof(n), "%d.%dms", ft10 / 10, ft10 % 10);
+  snprintf(b, sizeof(b), "%7s", n);
+  gfx->setTextSize(size);
+  gfx->setTextColor(col, C_BG);
+  gfx->setCursor(x, y);
+  gfx->print(b);
+}
+
+void putWh(int x, int y, uint8_t size, uint16_t col, int wh10) {
+  char n[20], b[24];
+  if (wh10 < 0) strcpy(n, "--Wh");
+  else snprintf(n, sizeof(n), "%d.%dWh", wh10 / 10, wh10 % 10);
+  snprintf(b, sizeof(b), "%8s", n);
+  gfx->setTextSize(size);
+  gfx->setTextColor(col, C_BG);
+  gfx->setCursor(x, y);
+  gfx->print(b);
+}
+
+void drawBarXY(int x, int y, int w, int h, int v, int maxv, uint16_t col) {
+  int f = (v < 0) ? 0 : constrain(v, 0, maxv) * w / maxv;
+  gfx->fillRect(x, y, f, h, col);
+  gfx->fillRect(x + f, y, w - f, h, C_DARK);
+}
+
+void drawBar(int y, int v, int maxv, uint16_t col) {
+  drawBarXY(20, y, 440, 22, v, maxv, col);
+}
+
+void label(int x, int y, uint8_t size, uint16_t col, const char *txt) {
+  gfx->setTextSize(size);
+  gfx->setTextColor(col, C_BG);
+  gfx->setCursor(x, y);
+  gfx->print(txt);
+}
+
+// Drosselungs-Block: Status, Zaehler, Gesamtdauer
+void drawThrottle(int x, const char *name, int st, int n, int secs) {
+  char b[40], t[40];
+  const char *s = (st < 0) ? "--" : (st > 0 ? "AN!" : "AUS");
+  uint16_t col = (st < 0) ? C_GREY : (st > 0 ? C_RED : C_GRN);
+  snprintf(b, sizeof(b), "%s: %-4s", name, s);
+  label(x, 192, 2, col, b);
+  if (st < 0) snprintf(t, sizeof(t), "Zaehler --");
+  else snprintf(t, sizeof(t), "Zaehler %dx %ds", n, secs);
+  snprintf(b, sizeof(b), "%-17s", t);
+  label(x, 212, 2, (st >= 0 && n > 0) ? C_YEL : C_GREY, b);
+}
+
+// Setzt Drehung und Farbmodus des Display-Chips neu (faengt Aussetzer ab)
+void healDisplay() {
+  gfx->setRotation(DISPLAY_ROTATION);
+  gfx->invertDisplay(DISPLAY_INVERT);
+}
+
+// ---------- Frametime-Graph ----------
+int msToY(int ft10) {
+  int maxv = GRAPH_MAX_MS * 10;
+  int v = constrain(ft10, 0, maxv);
+  return GY + GH - 2 - v * (GH - 3) / maxv;
+}
+
+void eraseBand(int xs, int w) {
+  if (xs >= GX + GW) return;
+  if (xs + w > GX + GW) w = GX + GW - xs;
+  gfx->fillRect(xs, GY, w, GH, C_BG);
+  gfx->drawFastHLine(xs, msToY(167), w, C_GRID);
+}
+
+void drawSeg(int a, int b) {
+  int x0 = GX + a * GSTEP;
+  int x1 = GX + b * GSTEP;
+  int y0 = msToY(ftHist[a]);
+  int y1 = msToY(ftHist[b]);
+  uint16_t col = ftColor(ftHist[b]);
+  gfx->drawLine(x0, y0, x1, y1, col);
+  gfx->drawLine(x0, y0 + 1, x1, y1 + 1, col);
+}
+
+void drawGraphFull() {
+  gfx->drawRect(GX - 1, GY - 1, GW + 2, GH + 2, C_GRID);
+  gfx->fillRect(GX, GY, GW, GH, C_BG);
+  gfx->drawFastHLine(GX, msToY(167), GW, C_GRID);
+  int j = (gIdx + GN - 1) % GN;
+  for (int k = 1; k < GN; k++) {
+    int d = (k - j + GN) % GN;
+    if (d >= 1 && d <= 3) continue;
+    if (ftHist[k - 1] < 0 || ftHist[k] < 0) continue;
+    drawSeg(k - 1, k);
+  }
+}
+
+void graphAdd(int ft10) {
+  ftHist[gIdx] = ft10;
+  if (page == PAGE_FPS) {
+    int x1 = GX + gIdx * GSTEP;
+    eraseBand(x1, GSTEP * 3);
+    if (gIdx > 0 && ftHist[gIdx - 1] >= 0 && ft10 >= 0) drawSeg(gIdx - 1, gIdx);
+  }
+  gIdx = (gIdx + 1) % GN;
+}
+
+// ---------- Seiten ----------
+void drawStatic() {
+  gfx->fillScreen(C_BG);
+  label(10, 8, 2, C_CYAN, titles[page]);
+  gfx->drawFastHLine(0, 30, 480, C_DARK);
+
+  gfx->drawFastHLine(0, 232, 480, C_DARK);
+  gfx->drawRoundRect(10, 238, 100, 30, 6, C_GREY);
+  gfx->drawRoundRect(370, 238, 100, 30, 6, C_GREY);
+  label(50, 242, 3, C_WHITE, "<");
+  label(410, 242, 3, C_WHITE, ">");
+  for (int i = 0; i < PAGES; i++) {
+    int x = 240 - (PAGES - 1) * 10 + i * 20;
+    if (i == page) gfx->fillCircle(x, 253, 5, C_WHITE);
+    else gfx->drawCircle(x, 253, 5, C_GREY);
+  }
+
+  if (page == 0) {
+    label(20, 42, 2, C_CYAN, "CPU");
+    label(260, 42, 2, C_CYAN, "GPU");
+    label(130, 80, 2, C_GREY, "Temp");
+    label(100, 122, 2, C_GREY, "Last");
+    label(370, 80, 2, C_GREY, "Temp");
+    label(340, 122, 2, C_GREY, "Last");
+    gfx->drawFastVLine(240, 36, 124, C_DARK);
+    gfx->drawFastHLine(0, 165, 480, C_DARK);
+    label(20, 190, 2, C_CYAN, "FPS");
+  } else if (page == 1 || page == 2) {
+    label(230, 84, 2, C_GREY, "Temperatur");
+    label(180, 148, 2, C_GREY, "Last");
+  } else if (page == PAGE_FPS) {
+    label(175, 56, 3, C_GREY, "FPS");
+    label(20, 92, 1, C_GREY, "Frametime  (Linie: 16.7 ms = 60 FPS)");
+    drawGraphFull();
+  } else if (page == 4) {
+    label(20, 40, 2, C_GREY, "Stabilitaet");
+    label(20, 168, 1, C_GREY, "Datenbasis (Spielzeit)");
+    label(20, 208, 1, C_GREY, "Stabilitaet = 1% Low / Avg FPS");
+    label(20, 218, 1, C_GREY, "Wechsel = Unterschied gerade/ungerade Frames (FG)");
+    gfx->drawFastVLine(235, 38, 164, C_DARK);
+    label(250, 42, 2, C_GREY, "Avg FPS");
+    label(250, 70, 2, C_GREY, "1% Low");
+    label(250, 98, 2, C_GREY, "0.1% Low");
+    label(250, 126, 2, C_GREY, "Jitter");
+    label(250, 154, 2, C_GREY, "Wechsel");
+    label(250, 182, 2, C_GREY, "Ruckler");
+  } else if (page == 5) {
+    label(20, 42, 2, C_CYAN, "CPU");
+    label(260, 42, 2, C_CYAN, "GPU");
+    gfx->drawFastVLine(240, 36, 108, C_DARK);
+    gfx->drawFastHLine(0, 150, 480, C_DARK);
+    label(20, 172, 2, C_GREY, "Gesamt");
+    label(260, 154, 1, C_GREY, "Verbrauch seit Skriptstart");
+    label(20, 212, 1, C_GREY, "Nur CPU + GPU laut AIDA64, ohne Rest des PCs");
+  } else if (page == 6) {
+    label(20, 38, 2, C_CYAN, "CPU");
+    label(250, 38, 2, C_CYAN, "GPU");
+    label(20, 64, 2, C_GREY, "Package");
+    label(20, 94, 2, C_GREY, "Kern max");
+    label(250, 64, 2, C_GREY, "Core");
+    label(250, 94, 2, C_GREY, "Hotspot");
+    gfx->drawFastVLine(240, 36, 86, C_DARK);
+    gfx->drawFastHLine(0, 124, 480, C_DARK);
+    label(20, 130, 1, C_GREY, "Mainboard");
+    label(175, 130, 1, C_GREY, "VRM (MOS)");
+    label(330, 130, 1, C_GREY, "SSD");
+    gfx->drawFastHLine(0, 172, 480, C_DARK);
+    label(20, 177, 1, C_GREY, "Thermische Drosselung (seit Skriptstart)");
+  }
+  connShown = -1;
+}
+
+void bigPage(int t, int l) {
+  putVal(20, 50, 8, tempColor(t), t, "C", 3);
+  putVal(20, 130, 6, loadColor(l), l, "%", 3);
+  drawBar(190, l, 100, loadColor(l));
+}
+
+void drawValues() {
+  switch (page) {
+    case 0:
+      putVal(20, 66, 4, tempColor(cur.ct), cur.ct, "C", 3);
+      putVal(20, 118, 3, loadColor(cur.cl), cur.cl, "%", 3);
+      putVal(260, 66, 4, tempColor(cur.gt), cur.gt, "C", 3);
+      putVal(260, 118, 3, loadColor(cur.gl), cur.gl, "%", 3);
+      putVal(90, 180, 4, fpsColor(cur.fps), cur.fps, "", 4);
+      break;
+    case 1:
+      bigPage(cur.ct, cur.cl);
+      break;
+    case 2:
+      bigPage(cur.gt, cur.gl);
+      break;
+    case PAGE_FPS:
+      putVal(20, 40, 6, fpsColor(cur.fps), cur.fps, "", 4);
+      putFt(290, 48, 4, ftColor(cur.ft), cur.ft);
+      break;
+    case 4:
+      putVal(20, 62, 8, stabColor(cur.st), cur.st, "%", 3);
+      drawBarXY(20, 138, 200, 22, cur.st, 100, stabColor(cur.st));
+      putVal(20, 178, 2, C_GREY, cur.ts, "s von 300s", 3);
+      label(20, 196, 1, C_GREY, cur.src == 1 ? "Quelle: PresentMon      " : "Quelle: RTSS (grob)     ");
+      putVal(350, 38, 3, fpsColor(cur.af), cur.af, "", 7);
+      putVal(350, 66, 3, fpsColor(cur.lo), cur.lo, "", 7);
+      putVal(350, 94, 3, fpsColor(cur.l1), cur.l1, "", 7);
+      putFt(350, 122, 3, jtColor(cur.jt), cur.jt);
+      putVal(350, 150, 3, alColor(cur.al), cur.al, "%", 6);
+      putVal(350, 178, 3, ruColor(cur.ru), cur.ru, "", 7);
+      break;
+    case 5: {
+      putVal(20, 64, 6, pwrColor(cur.cp, CPU_MAX_W), cur.cp, "W", 3);
+      putVal(260, 64, 6, pwrColor(cur.gp, GPU_MAX_W), cur.gp, "W", 3);
+      drawBarXY(20, 118, 200, 16, cur.cp, CPU_MAX_W, pwrColor(cur.cp, CPU_MAX_W));
+      drawBarXY(260, 118, 200, 16, cur.gp, GPU_MAX_W, pwrColor(cur.gp, GPU_MAX_W));
+      int sum = (cur.cp >= 0 && cur.gp >= 0) ? cur.cp + cur.gp : -1;
+      putVal(100, 164, 4, C_WHITE, sum, "W", 3);
+      putWh(260, 170, 3, C_WHITE, cur.wh);
+      break;
+    }
+    case 6:
+      putVal(130, 60, 3, tColor(cur.ct, 70, 85), cur.ct, "C", 3);
+      putVal(130, 90, 3, tColor(cur.ck, 70, 85), cur.ck, "C", 3);
+      putVal(360, 60, 3, tColor(cur.gt, 70, 83), cur.gt, "C", 3);
+      putVal(360, 90, 3, tColor(cur.gh, 80, 90), cur.gh, "C", 3);
+      putVal(20, 142, 3, tColor(cur.bm, 60, 75), cur.bm, "C", 3);
+      putVal(175, 142, 3, tColor(cur.mo, 70, 90), cur.mo, "C", 3);
+      putVal(330, 142, 3, tColor(cur.sd, 60, 70), cur.sd, "C", 3);
+      drawThrottle(20, "CPU", cur.xc, cur.xcn, cur.xcs);
+      drawThrottle(250, "GPU", cur.xg, cur.xgn, cur.xgs);
+      break;
+  }
+}
+
+void refreshPage() {
+  drawStatic();
+  drawValues();
+  dirty = false;
+}
+
+// ---------- Serielle Daten ----------
+void applyField(Data &d, const char *k, int v) {
+  if      (!strcmp(k, "CT"))  d.ct = v;
+  else if (!strcmp(k, "CL"))  d.cl = v;
+  else if (!strcmp(k, "GT"))  d.gt = v;
+  else if (!strcmp(k, "GL"))  d.gl = v;
+  else if (!strcmp(k, "FPS")) d.fps = v;
+  else if (!strcmp(k, "FT"))  d.ft = v;
+  else if (!strcmp(k, "CP"))  d.cp = v;
+  else if (!strcmp(k, "GP"))  d.gp = v;
+  else if (!strcmp(k, "WH"))  d.wh = v;
+  else if (!strcmp(k, "AF"))  d.af = v;
+  else if (!strcmp(k, "LO"))  d.lo = v;
+  else if (!strcmp(k, "L1"))  d.l1 = v;
+  else if (!strcmp(k, "JT"))  d.jt = v;
+  else if (!strcmp(k, "AL"))  d.al = v;
+  else if (!strcmp(k, "ST"))  d.st = v;
+  else if (!strcmp(k, "RU"))  d.ru = v;
+  else if (!strcmp(k, "TS"))  d.ts = v;
+  else if (!strcmp(k, "SRC")) d.src = v;
+  else if (!strcmp(k, "CK"))  d.ck = v;
+  else if (!strcmp(k, "GH"))  d.gh = v;
+  else if (!strcmp(k, "BM"))  d.bm = v;
+  else if (!strcmp(k, "MO"))  d.mo = v;
+  else if (!strcmp(k, "SD"))  d.sd = v;
+  else if (!strcmp(k, "XC"))  d.xc = v;
+  else if (!strcmp(k, "XCN")) d.xcn = v;
+  else if (!strcmp(k, "XCS")) d.xcs = v;
+  else if (!strcmp(k, "XG"))  d.xg = v;
+  else if (!strcmp(k, "XGN")) d.xgn = v;
+  else if (!strcmp(k, "XGS")) d.xgs = v;
+  else if (!strcmp(k, "FS"))  { d.fs = v; d.gotFs = true; }
+}
+
+void handleLine(char *s) {
+  Data d;
+  char *save = nullptr;
+  for (char *tok = strtok_r(s, ",", &save); tok; tok = strtok_r(nullptr, ",", &save)) {
+    char *c = strchr(tok, ':');
+    if (!c) continue;
+    *c = 0;
+    applyField(d, tok, atoi(c + 1));
+  }
+  if (!d.gotFs) return;
+
+  cur = d;
+  graphAdd(cur.ft);
+
+  if (cur.fs == 1 && fsState == 0) {
+    pageBeforeFs = page;
+    page = PAGE_FPS;
+    pageChanged = true;
+  } else if (cur.fs == 0 && fsState == 1) {
+    page = pageBeforeFs;
+    pageChanged = true;
+  }
+  fsState = cur.fs;
+  lastData = millis();
+  dirty = true;
+}
+
+void readSerial() {
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\n') {
+      lineBuf[lineLen] = 0;
+      handleLine(lineBuf);
+      lineLen = 0;
+    } else if (ch != '\r' && lineLen < (int)sizeof(lineBuf) - 1) {
+      lineBuf[lineLen++] = ch;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  for (int i = 0; i < GN; i++) ftHist[i] = -1;
+
+  pinMode(1, OUTPUT);
+  digitalWrite(1, HIGH);
+
+  gfx->begin();
+  healDisplay();
+  tp.begin();
+  tp.setRotation(ROTATION_NORMAL);
+  Wire.setClock(400000);
+
+  refreshPage();
+}
+
+void loop() {
+  readSerial();
+
+  if (millis() - lastHeal > 3000) {
+    lastHeal = millis();
+    healDisplay();
+  }
+
+  tp.read();
+  bool t = tp.isTouched;
+  if (t && !wasTouched) {
+    int x = tp.points[0].x;
+    int y = tp.points[0].y;
+    if (y >= 232) {
+      if (x < 120) { page = (page + PAGES - 1) % PAGES; pageChanged = true; }
+      else if (x > 360) { page = (page + 1) % PAGES; pageChanged = true; }
+    }
+  }
+  wasTouched = t;
+
+  if (pageChanged) {
+    pageChanged = false;
+    refreshPage();
+  }
+
+  int conn = (lastData != 0 && millis() - lastData < 3000) ? 1 : 0;
+  if (conn != connShown) {
+    connShown = conn;
+    gfx->fillCircle(460, 16, 6, conn ? C_GRN : C_RED);
+  }
+
+  if (dirty) {
+    dirty = false;
+    drawValues();
+  }
+}
